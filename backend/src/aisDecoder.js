@@ -1,6 +1,63 @@
 class AISDecoder {
-  constructor() {
+  constructor(options = {}) {
     this.partialMessages = new Map();
+    this.timeoutMs = options.timeoutMs || 10000;
+    this.maxPartialMessages = options.maxPartialMessages || 100;
+    this.cleanupIntervalMs = options.cleanupIntervalMs || 2000;
+    this.stats = {
+      totalFragments: 0,
+      completedMessages: 0,
+      timedOutMessages: 0,
+      evictedMessages: 0
+    };
+
+    this._startCleanupTimer();
+  }
+
+  _startCleanupTimer() {
+    this._cleanupInterval = setInterval(() => {
+      this._cleanupExpired();
+    }, this.cleanupIntervalMs);
+
+    if (this._cleanupInterval.unref) {
+      this._cleanupInterval.unref();
+    }
+  }
+
+  _cleanupExpired() {
+    const now = Date.now();
+    let expiredCount = 0;
+
+    for (const [key, msg] of this.partialMessages) {
+      if (now - msg.lastUpdated > this.timeoutMs) {
+        this.partialMessages.delete(key);
+        expiredCount++;
+      }
+    }
+
+    if (expiredCount > 0) {
+      this.stats.timedOutMessages += expiredCount;
+    }
+
+    if (this.partialMessages.size > this.maxPartialMessages) {
+      const entriesToDelete = this.partialMessages.size - this.maxPartialMessages;
+      const keys = Array.from(this.partialMessages.keys()).slice(0, entriesToDelete);
+      for (const key of keys) {
+        this.partialMessages.delete(key);
+      }
+      this.stats.evictedMessages += entriesToDelete;
+    }
+  }
+
+  getPartialMessageCount() {
+    return this.partialMessages.size;
+  }
+
+  getStats() {
+    return {
+      ...this.stats,
+      pendingMessages: this.partialMessages.size
+    };
   }
 
   decodeAIVDM(sentence) {
@@ -25,7 +82,12 @@ class AISDecoder {
     if (starIdx === -1) return null;
 
     const dataPart = trimmed.substring(1, starIdx);
-    const checksum = parseInt(trimmed.substring(starIdx + 1), 16);
+    const checksumStr = trimmed.substring(starIdx + 1);
+
+    if (checksumStr.length < 2) return null;
+
+    const checksum = parseInt(checksumStr, 16);
+    if (isNaN(checksum)) return null;
 
     let calcChecksum = 0;
     for (let i = 0; i < dataPart.length; i++) {
@@ -40,11 +102,18 @@ class AISDecoder {
     const talker = fields[0].substring(0, 2);
     const type = fields[0].substring(2);
 
+    const fragCount = parseInt(fields[1], 10);
+    const fragNum = parseInt(fields[2], 10);
+
+    if (isNaN(fragCount) || isNaN(fragNum)) return null;
+    if (fragCount < 1 || fragCount > 9) return null;
+    if (fragNum < 1 || fragNum > fragCount) return null;
+
     return {
       talker,
       type,
-      fragmentCount: parseInt(fields[1], 10),
-      fragmentNumber: parseInt(fields[2], 10),
+      fragmentCount: fragCount,
+      fragmentNumber: fragNum,
       messageId: fields[3] || '0',
       channel: fields[4],
       payload: fields[5],
@@ -53,32 +122,52 @@ class AISDecoder {
   }
 
   handleMultiFragment(messageId, fragmentCount, fragmentNumber, payload, fillBits, channel) {
-    const key = `${messageId}_${channel}`;
+    const key = `${messageId}_${channel}_${fragmentCount}`;
+    const now = Date.now();
 
-    if (!this.partialMessages.has(key)) {
-      this.partialMessages.set(key, {
-        fragments: [],
+    this.stats.totalFragments++;
+
+    let msg = this.partialMessages.get(key);
+
+    if (!msg) {
+      if (this.partialMessages.size >= this.maxPartialMessages) {
+        this._cleanupExpired();
+        if (this.partialMessages.size >= this.maxPartialMessages) {
+          return null;
+        }
+      }
+
+      msg = {
+        fragments: new Array(fragmentCount).fill(null),
         total: fragmentCount,
-        received: 0
-      });
+        received: 0,
+        createdAt: now,
+        lastUpdated: now
+      };
+      this.partialMessages.set(key, msg);
+    } else {
+      if (msg.total !== fragmentCount) {
+        msg.fragments = new Array(fragmentCount).fill(null);
+        msg.received = 0;
+        msg.total = fragmentCount;
+      }
+      msg.lastUpdated = now;
     }
 
-    const msg = this.partialMessages.get(key);
-    msg.fragments[fragmentNumber - 1] = payload;
-    msg.received++;
+    const idx = fragmentNumber - 1;
+    if (msg.fragments[idx] === null) {
+      msg.fragments[idx] = payload;
+      msg.received++;
+    }
 
     if (msg.received >= msg.total) {
       this.partialMessages.delete(key);
+      this.stats.completedMessages++;
+
       const fullPayload = msg.fragments.join('');
       const bits = this.decode6BitASCII(fullPayload, fillBits);
       return this.decodeMessage(bits, channel);
     }
-
-    setTimeout(() => {
-      if (this.partialMessages.has(key)) {
-        this.partialMessages.delete(key);
-      }
-    }, 10000);
 
     return null;
   }
@@ -351,6 +440,14 @@ class AISDecoder {
     }
 
     return { ...base, decoded: false };
+  }
+
+  destroy() {
+    if (this._cleanupInterval) {
+      clearInterval(this._cleanupInterval);
+      this._cleanupInterval = null;
+    }
+    this.partialMessages.clear();
   }
 }
 

@@ -2,14 +2,26 @@ const WebSocket = require('ws');
 const EventEmitter = require('events');
 
 class WebSocketServer extends EventEmitter {
-  constructor(port) {
+  constructor(port, options = {}) {
     super();
     this.port = port;
     this.server = null;
     this.clients = new Set();
+    this.clientInfo = new WeakMap();
     this.vesselCache = new Map();
     this.broadcastInterval = null;
-    this.broadcastMs = 500;
+    this.broadcastMs = options.broadcastMs || 500;
+    this.pingIntervalMs = options.pingIntervalMs || 15000;
+    this.pingTimeoutMs = options.pingTimeoutMs || 30000;
+    this.vesselExpiryMs = options.vesselExpiryMs || 30 * 60 * 1000;
+    this.cleanupIntervalMs = options.cleanupIntervalMs || 60000;
+    this.pingInterval = null;
+    this.cleanupInterval = null;
+    this.stats = {
+      totalConnections: 0,
+      totalDisconnections: 0,
+      pingTimeouts: 0
+    };
   }
 
   start() {
@@ -21,20 +33,35 @@ class WebSocketServer extends EventEmitter {
         console.log(`[WS] Client connected: ${clientId}`);
 
         this.clients.add(ws);
+        this.stats.totalConnections++;
 
-        const snapshot = this.getVesselSnapshot();
-        if (snapshot.length > 0) {
-          ws.send(JSON.stringify({
-            type: 'snapshot',
-            vessels: snapshot,
-            timestamp: Date.now()
-          }));
-        }
+        this.clientInfo.set(ws, {
+          id: clientId,
+          connectedAt: Date.now(),
+          lastPongAt: Date.now(),
+          missedPings: 0
+        });
+
+        ws.on('pong', () => {
+          const info = this.clientInfo.get(ws);
+          if (info) {
+            info.lastPongAt = Date.now();
+            info.missedPings = 0;
+          }
+        });
 
         ws.on('message', (data) => {
           try {
             const msg = JSON.parse(data.toString());
-            this.emit('message', msg, ws);
+            if (msg.type === 'pong') {
+              const info = this.clientInfo.get(ws);
+              if (info) {
+                info.lastPongAt = Date.now();
+                info.missedPings = 0;
+              }
+            } else {
+              this.emit('message', msg, ws);
+            }
           } catch (e) {
             console.error('[WS] Failed to parse message:', e.message);
           }
@@ -42,18 +69,29 @@ class WebSocketServer extends EventEmitter {
 
         ws.on('close', () => {
           this.clients.delete(ws);
-          console.log(`[WS] Client disconnected. Total: ${this.clients.size}`);
+          this.stats.totalDisconnections++;
+          console.log(`[WS] Client disconnected: ${clientId}. Total: ${this.clients.size}`);
         });
 
         ws.on('error', (err) => {
           console.error('[WS] WebSocket error:', err.message);
           this.clients.delete(ws);
         });
+
+        const snapshot = this.getVesselSnapshot();
+        ws.send(JSON.stringify({
+          type: 'snapshot',
+          vessels: snapshot,
+          timestamp: Date.now(),
+          serverTime: Date.now()
+        }));
       });
 
       this.server.on('listening', () => {
         console.log(`[WS] WebSocket server listening on port ${this.port}`);
         this.startBroadcast();
+        this.startHeartbeat();
+        this.startCleanup();
         resolve();
       });
 
@@ -61,6 +99,82 @@ class WebSocketServer extends EventEmitter {
         reject(err);
       });
     });
+  }
+
+  startHeartbeat() {
+    if (this.pingInterval) return;
+
+    this.pingInterval = setInterval(() => {
+      const now = Date.now();
+
+      for (const ws of this.clients) {
+        if (ws.readyState !== WebSocket.OPEN) continue;
+
+        const info = this.clientInfo.get(ws);
+        if (!info) continue;
+
+        if (now - info.lastPongAt > this.pingTimeoutMs) {
+          this.stats.pingTimeouts++;
+          console.log(`[WS] Ping timeout for client ${info.id}, terminating`);
+          ws.terminate();
+          this.clients.delete(ws);
+          continue;
+        }
+
+        try {
+          ws.ping();
+        } catch (err) {
+          console.error('[WS] Ping error:', err.message);
+        }
+      }
+    }, this.pingIntervalMs);
+
+    if (this.pingInterval.unref) {
+      this.pingInterval.unref();
+    }
+  }
+
+  stopHeartbeat() {
+    if (this.pingInterval) {
+      clearInterval(this.pingInterval);
+      this.pingInterval = null;
+    }
+  }
+
+  startCleanup() {
+    if (this.cleanupInterval) return;
+
+    this.cleanupInterval = setInterval(() => {
+      this.cleanupExpiredVessels();
+    }, this.cleanupIntervalMs);
+
+    if (this.cleanupInterval.unref) {
+      this.cleanupInterval.unref();
+    }
+  }
+
+  stopCleanup() {
+    if (this.cleanupInterval) {
+      clearInterval(this.cleanupInterval);
+      this.cleanupInterval = null;
+    }
+  }
+
+  cleanupExpiredVessels() {
+    const now = Date.now();
+    let expiredCount = 0;
+
+    for (const [mmsi, vessel] of this.vesselCache) {
+      const lastUpdate = vessel._lastUpdate || 0;
+      if (now - lastUpdate > this.vesselExpiryMs) {
+        this.vesselCache.delete(mmsi);
+        expiredCount++;
+      }
+    }
+
+    if (expiredCount > 0) {
+      console.log(`[WS] Cleaned up ${expiredCount} expired vessels from cache`);
+    }
   }
 
   startBroadcast() {
@@ -73,7 +187,8 @@ class WebSocketServer extends EventEmitter {
           this.broadcast({
             type: 'updates',
             vessels: updates,
-            timestamp: Date.now()
+            timestamp: Date.now(),
+            serverTime: Date.now()
           });
         }
       }
@@ -97,6 +212,8 @@ class WebSocketServer extends EventEmitter {
         _dirty: true,
         _lastUpdate: Date.now()
       });
+    } else if (existing) {
+      existing._lastUpdate = Date.now();
     }
   }
 
@@ -110,7 +227,7 @@ class WebSocketServer extends EventEmitter {
     const cogDiff = Math.abs((oldData.cog || 0) - (newData.cog || 0));
     const sogDiff = Math.abs((oldData.sog || 0) - (newData.sog || 0));
 
-    return latDiff > posThreshold || lonDiff > posThreshold || 
+    return latDiff > posThreshold || lonDiff > posThreshold ||
            cogDiff > cogThreshold || sogDiff > sogThreshold ||
            !oldData._lastUpdate || (Date.now() - oldData._lastUpdate > 10000);
   }
@@ -161,6 +278,9 @@ class WebSocketServer extends EventEmitter {
   stop() {
     return new Promise((resolve) => {
       this.stopBroadcast();
+      this.stopHeartbeat();
+      this.stopCleanup();
+
       if (this.server) {
         this.server.close(() => {
           for (const ws of this.clients) {
@@ -182,6 +302,14 @@ class WebSocketServer extends EventEmitter {
 
   getVesselCount() {
     return this.vesselCache.size;
+  }
+
+  getStats() {
+    return {
+      ...this.stats,
+      activeConnections: this.clients.size,
+      cachedVessels: this.vesselCache.size
+    };
   }
 }
 

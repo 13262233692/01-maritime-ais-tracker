@@ -7,6 +7,7 @@ mapboxgl.accessToken = import.meta.env.VITE_MAPBOX_TOKEN || 'pk.eyJ1IjoiZGVtbyIs
 const INITIAL_CENTER = [122.23, 31.23];
 const INITIAL_ZOOM = 9;
 const UPDATE_THROTTLE_MS = 50;
+const STALE_COLOR = '#666666';
 
 const SHIP_TYPE_COLORS = {
   0: '#9fb3c8',
@@ -51,60 +52,26 @@ const SHIP_TYPE_COLORS = {
   90: '#ff6f00'
 };
 
-function getShipColor(shipType) {
+function getShipColor(shipType, isStale) {
+  if (isStale) return STALE_COLOR;
   return SHIP_TYPE_COLORS[shipType] || '#9fb3c8';
-}
-
-function createShipIcon(color) {
-  const canvas = document.createElement('canvas');
-  canvas.width = 32;
-  canvas.height = 32;
-  const ctx = canvas.getContext('2d');
-
-  ctx.clearRect(0, 0, 32, 32);
-
-  ctx.save();
-  ctx.translate(16, 16);
-
-  ctx.fillStyle = color;
-  ctx.strokeStyle = '#ffffff';
-  ctx.lineWidth = 1.5;
-
-  ctx.beginPath();
-  ctx.moveTo(0, -12);
-  ctx.lineTo(6, 8);
-  ctx.lineTo(3, 10);
-  ctx.lineTo(-3, 10);
-  ctx.lineTo(-6, 8);
-  ctx.closePath();
-  ctx.fill();
-  ctx.stroke();
-
-  ctx.fillStyle = color;
-  ctx.beginPath();
-  ctx.moveTo(0, -6);
-  ctx.lineTo(2, 2);
-  ctx.lineTo(-2, 2);
-  ctx.closePath();
-  ctx.fill();
-
-  ctx.restore();
-
-  return { data: ctx.getImageData(0, 0, 32, 32), width: 32, height: 32 };
 }
 
 function VesselMap({ onVesselSelect }) {
   const mapContainerRef = useRef(null);
   const mapRef = useRef(null);
   const sourceRef = useRef(null);
-  const { vessels, isConnected } = useAISWebSocket();
+  const { vessels, isConnected, connectionStatus } = useAISWebSocket();
   const lastUpdateRef = useRef(0);
   const pendingVesselsRef = useRef(new Map());
   const animationFrameRef = useRef(null);
   const popupRef = useRef(null);
 
   const updateMapData = useCallback(() => {
-    if (!mapRef.current || !sourceRef.current) return;
+    if (!mapRef.current || !sourceRef.current) {
+      animationFrameRef.current = requestAnimationFrame(updateMapData);
+      return;
+    }
 
     const now = Date.now();
     if (now - lastUpdateRef.current < UPDATE_THROTTLE_MS) {
@@ -121,8 +88,10 @@ function VesselMap({ onVesselSelect }) {
     const features = [];
     for (const [mmsi, vessel] of pending) {
       if (vessel.longitude != null && vessel.latitude != null) {
+        const isStale = vessel._stale === true;
         features.push({
           type: 'Feature',
+          id: mmsi,
           geometry: {
             type: 'Point',
             coordinates: [vessel.longitude, vessel.latitude]
@@ -135,7 +104,8 @@ function VesselMap({ onVesselSelect }) {
             heading: vessel.heading != null ? vessel.heading : 0,
             navStatus: vessel.navStatus != null ? vessel.navStatus : 0,
             shipType: vessel.shipType != null ? vessel.shipType : 0,
-            color: getShipColor(vessel.shipType)
+            color: getShipColor(vessel.shipType, isStale),
+            stale: isStale
           }
         });
       }
@@ -173,8 +143,10 @@ function VesselMap({ onVesselSelect }) {
     map.addControl(new mapboxgl.ScaleControl({ unit: 'nautical' }), 'bottom-left');
 
     map.on('load', () => {
-      const shipIcon = createShipIcon('#1a73e8');
-      map.addImage('vessel-icon', shipIcon.data, { sdf: false });
+      const activeIcon = createVesselIcon('#1a73e8', false);
+      const staleIcon = createVesselIcon(STALE_COLOR, true);
+      map.addImage('vessel-icon-active', activeIcon.data, { sdf: false });
+      map.addImage('vessel-icon-stale', staleIcon.data, { sdf: false });
 
       map.addSource('vessels', {
         type: 'geojson',
@@ -187,38 +159,6 @@ function VesselMap({ onVesselSelect }) {
       });
 
       sourceRef.current = map.getSource('vessels');
-
-      map.addLayer({
-        id: 'vessels-symbol',
-        type: 'symbol',
-        source: 'vessels',
-        layout: {
-          'icon-image': 'vessel-icon',
-          'icon-size': [
-            'interpolate',
-            ['linear'],
-            ['zoom'],
-            4, 0.5,
-            8, 0.8,
-            12, 1.2,
-            16, 1.8
-          ],
-          'icon-rotate': ['get', 'cog'],
-          'icon-allow-overlap': true,
-          'icon-ignore-placement': true,
-          'icon-rotation-alignment': 'map',
-          'symbol-sort-key': ['get', 'sog']
-        },
-        paint: {
-          'icon-color': ['get', 'color'],
-          'icon-opacity': [
-            'case',
-            ['boolean', ['feature-state', 'hover'], false],
-            1,
-            0.9
-          ]
-        }
-      });
 
       map.addLayer({
         id: 'vessels-glow',
@@ -235,9 +175,50 @@ function VesselMap({ onVesselSelect }) {
           ],
           'circle-color': ['get', 'color'],
           'circle-blur': 1.5,
-          'circle-opacity': 0.3
+          'circle-opacity': [
+            'case',
+            ['get', 'stale'],
+            0.15,
+            0.3
+          ]
         }
-      }, 'vessels-symbol');
+      });
+
+      map.addLayer({
+        id: 'vessels-symbol',
+        type: 'symbol',
+        source: 'vessels',
+        layout: {
+          'icon-image': [
+            'case',
+            ['get', 'stale'],
+            'vessel-icon-stale',
+            'vessel-icon-active'
+          ],
+          'icon-size': [
+            'interpolate',
+            ['linear'],
+            ['zoom'],
+            4, 0.5,
+            8, 0.8,
+            12, 1.2,
+            16, 1.8
+          ],
+          'icon-rotate': ['get', 'cog'],
+          'icon-allow-overlap': true,
+          'icon-ignore-placement': true,
+          'icon-rotation-alignment': 'map',
+          'symbol-sort-key': ['get', 'sog']
+        },
+        paint: {
+          'icon-opacity': [
+            'case',
+            ['get', 'stale'],
+            0.5,
+            0.95
+          ]
+        }
+      });
 
       animationFrameRef.current = requestAnimationFrame(updateMapData);
     });
@@ -251,6 +232,8 @@ function VesselMap({ onVesselSelect }) {
           popupRef.current.remove();
         }
 
+        const staleText = props.stale ? '<span style="color:#ff6f00;"> (信号丢失)</span>' : '';
+
         const popup = new mapboxgl.Popup({
           closeButton: true,
           closeOnClick: false,
@@ -259,7 +242,7 @@ function VesselMap({ onVesselSelect }) {
           .setLngLat(feature.geometry.coordinates)
           .setHTML(`
             <div class="popup-content">
-              <div class="popup-vessel-name">${props.name}</div>
+              <div class="popup-vessel-name">${props.name}${staleText}</div>
               <div class="popup-vessel-detail">MMSI: ${props.mmsi}</div>
               <div class="popup-vessel-detail">航速: ${props.sog.toFixed(1)} kn</div>
               <div class="popup-vessel-detail">航向: ${props.cog.toFixed(0)}°</div>
@@ -306,6 +289,44 @@ function VesselMap({ onVesselSelect }) {
   return (
     <div ref={mapContainerRef} className="map-container" />
   );
+}
+
+function createVesselIcon(color, isStale) {
+  const canvas = document.createElement('canvas');
+  canvas.width = 32;
+  canvas.height = 32;
+  const ctx = canvas.getContext('2d');
+
+  ctx.clearRect(0, 0, 32, 32);
+
+  ctx.save();
+  ctx.translate(16, 16);
+
+  ctx.fillStyle = color;
+  ctx.strokeStyle = isStale ? '#888888' : '#ffffff';
+  ctx.lineWidth = 1.5;
+
+  ctx.beginPath();
+  ctx.moveTo(0, -12);
+  ctx.lineTo(6, 8);
+  ctx.lineTo(3, 10);
+  ctx.lineTo(-3, 10);
+  ctx.lineTo(-6, 8);
+  ctx.closePath();
+  ctx.fill();
+  ctx.stroke();
+
+  ctx.fillStyle = color;
+  ctx.beginPath();
+  ctx.moveTo(0, -6);
+  ctx.lineTo(2, 2);
+  ctx.lineTo(-2, 2);
+  ctx.closePath();
+  ctx.fill();
+
+  ctx.restore();
+
+  return { data: ctx.getImageData(0, 0, 32, 32), width: 32, height: 32 };
 }
 
 export default VesselMap;
