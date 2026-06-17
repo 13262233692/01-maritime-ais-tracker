@@ -76,6 +76,32 @@
   color: var(--danger);
 }
 
+.status-value.connecting {
+  color: var(--warning);
+}
+
+.status-value.reconnecting {
+  color: var(--warning);
+}
+
+.status-value.error {
+  color: var(--danger);
+}
+
+.status-value.warning {
+  color: var(--warning);
+}
+
+.status-value.alert {
+  color: #ff0000;
+  animation: alert-blink 1s ease-in-out infinite;
+}
+
+@keyframes alert-blink {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.4; }
+}
+
 .vessel-panel {
   position: absolute;
   top: 16px;
@@ -145,11 +171,11 @@
   height: 100%;
 }
 
-.mapboxgl-popup {
+.maplibregl-popup {
   z-index: 4;
 }
 
-.mapboxgl-popup-content {
+.maplibregl-popup-content {
   background: var(--bg-panel) !important;
   color: var(--text-primary) !important;
   border: 1px solid var(--border-color) !important;
@@ -158,7 +184,7 @@
   font-family: inherit;
 }
 
-.mapboxgl-popup-tip {
+.maplibregl-popup-tip {
   border-top-color: var(--bg-panel) !important;
 }
 

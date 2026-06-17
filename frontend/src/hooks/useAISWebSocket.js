@@ -10,6 +10,8 @@ const VESSEL_EXPIRE_THRESHOLD = 120000;
 
 export function useAISWebSocket() {
   const [vessels, setVessels] = useState(new Map());
+  const [trajectoryPredictions, setTrajectoryPredictions] = useState([]);
+  const [collisionAlerts, setCollisionAlerts] = useState([]);
   const [isConnected, setIsConnected] = useState(false);
   const [connectionStatus, setConnectionStatus] = useState('disconnected');
   const [stats, setStats] = useState({
@@ -17,7 +19,8 @@ export function useAISWebSocket() {
     staleVesselCount: 0,
     updatesPerSecond: 0,
     lastUpdate: null,
-    latency: null
+    latency: null,
+    activeAlerts: 0
   });
 
   const wsRef = useRef(null);
@@ -30,6 +33,7 @@ export function useAISWebSocket() {
   const connectionTimerRef = useRef(null);
   const staleCheckTimerRef = useRef(null);
   const reconnectingRef = useRef(false);
+  const collisionAlertsRef = useRef([]);
 
   const connect = useCallback(() => {
     if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) return;
@@ -214,6 +218,16 @@ export function useAISWebSocket() {
         currentMap.set(vessel.mmsi, { ...existing, ...vessel, _lastUpdate: now, _stale: false });
       }
       setVessels(new Map(currentMap));
+    } else if (msg.type === 'trajectory_predictions') {
+      setTrajectoryPredictions(msg.predictions || []);
+    } else if (msg.type === 'collision_alerts') {
+      setCollisionAlerts(prev => {
+        const existing = prev || [];
+        const newAlerts = msg.alerts || [];
+        const merged = [...newAlerts, ...existing].slice(0, 20);
+        collisionAlertsRef.current = merged;
+        return merged;
+      });
     }
 
     const now = Date.now();
@@ -226,7 +240,8 @@ export function useAISWebSocket() {
         vesselCount: vesselMapRef.current.size,
         updatesPerSecond: Math.round(updateCountRef.current / elapsed),
         lastUpdate: now,
-        latency: latency || prev.latency
+        latency: latency || prev.latency,
+        activeAlerts: collisionAlertsRef.current.length
       }));
 
       updateCountRef.current = 0;
@@ -254,6 +269,8 @@ export function useAISWebSocket() {
 
   return {
     vessels,
+    trajectoryPredictions,
+    collisionAlerts,
     isConnected,
     connectionStatus,
     stats,

@@ -4,6 +4,8 @@ const AISDecoder = require('./aisDecoder');
 const { TCPServer, TCPClient } = require('./tcpServer');
 const Database = require('./database');
 const WebSocketServer = require('./websocketServer');
+const TrajectoryPredictor = require('./trajectoryPredictor');
+const CollisionDetector = require('./collisionDetector');
 
 const config = {
   tcpPort: parseInt(process.env.TCP_PORT) || 5000,
@@ -17,7 +19,10 @@ const config = {
   dbUser: process.env.DB_USER || 'postgres',
   dbPassword: process.env.DB_PASSWORD || 'postgres',
   enableDb: process.env.ENABLE_DB === 'true',
-  useTcpClient: process.env.USE_TCP_CLIENT === 'true'
+  useTcpClient: process.env.USE_TCP_CLIENT === 'true',
+  predictionIntervalMs: parseInt(process.env.PREDICTION_INTERVAL_MS) || 10000,
+  collisionCheckIntervalMs: parseInt(process.env.COLLISION_CHECK_INTERVAL_MS) || 15000,
+  trajectoryCleanupIntervalMs: parseInt(process.env.TRAJECTORY_CLEANUP_MS) || 60000
 };
 
 class AISTrackerServer {
@@ -27,10 +32,16 @@ class AISTrackerServer {
     this.tcpServer = null;
     this.tcpClient = null;
     this.wsServer = null;
+    this.trajectoryPredictor = new TrajectoryPredictor();
+    this.collisionDetector = new CollisionDetector(this.trajectoryPredictor);
+    this.predictionInterval = null;
+    this.collisionInterval = null;
+    this.trajectoryCleanupInterval = null;
     this.stats = {
       sentencesReceived: 0,
       messagesDecoded: 0,
       positionsProcessed: 0,
+      collisionAlerts: 0,
       startTime: Date.now()
     };
   }
@@ -81,6 +92,9 @@ class AISTrackerServer {
       await this.tcpServer.start();
     }
 
+    this.startPredictionEngine();
+    this.startCollisionDetection();
+    this.startTrajectoryCleanup();
     this.printStatsPeriodically();
 
     console.log('\n=== Server started successfully ===');
@@ -90,6 +104,90 @@ class AISTrackerServer {
     }
     if (this.tcpClient) {
       console.log(`TCP Client: connecting to ${config.aisReceiverHost}:${config.aisReceiverPort}`);
+    }
+    console.log(`[Predict] Trajectory prediction: every ${config.predictionIntervalMs / 1000}s`);
+    console.log(`[Collision] Collision detection: every ${config.collisionCheckIntervalMs / 1000}s`);
+  }
+
+  startPredictionEngine() {
+    this.predictionInterval = setInterval(() => {
+      try {
+        const highRiskMmsis = this.trajectoryPredictor.getHighRiskVessels();
+        const predictions = [];
+
+        for (const mmsi of highRiskMmsis) {
+          const prediction = this.trajectoryPredictor.predictTrajectory(mmsi);
+          if (prediction && prediction.points.length > 0) {
+            const info = this.trajectoryPredictor.getVesselInfo(mmsi);
+            predictions.push({
+              mmsi: prediction.mmsi,
+              model: prediction.model,
+              trajectory: prediction.points.map(p => ({
+                lon: p.lon,
+                lat: p.lat,
+                timeOffset: p.timeOffset
+              })),
+              name: info ? info.name : null,
+              shipType: info ? info.shipType : null,
+              generatedAt: prediction.generatedAt
+            });
+          }
+        }
+
+        if (predictions.length > 0 && this.wsServer.getClientCount() > 0) {
+          this.wsServer.broadcast({
+            type: 'trajectory_predictions',
+            predictions,
+            timestamp: Date.now(),
+            serverTime: Date.now()
+          });
+        }
+      } catch (err) {
+        console.error('[Predict] Prediction error:', err.message);
+      }
+    }, config.predictionIntervalMs);
+
+    if (this.predictionInterval.unref) {
+      this.predictionInterval.unref();
+    }
+  }
+
+  startCollisionDetection() {
+    this.collisionInterval = setInterval(() => {
+      try {
+        const newAlerts = this.collisionDetector.detectCollisions();
+
+        if (newAlerts.length > 0) {
+          this.stats.collisionAlerts += newAlerts.length;
+
+          for (const alert of newAlerts) {
+            console.log(`[ALERT] Collision warning: ${alert.vessel1.name}(${alert.vessel1.mmsi}) <-> ${alert.vessel2.name}(${alert.vessel2.mmsi}) | Time diff: ${(alert.timeDiff / 60).toFixed(1)}min | Distance: ${alert.distance.toFixed(2)}nm | Severity: ${alert.severity}`);
+          }
+
+          this.wsServer.broadcast({
+            type: 'collision_alerts',
+            alerts: newAlerts,
+            timestamp: Date.now(),
+            serverTime: Date.now()
+          });
+        }
+      } catch (err) {
+        console.error('[Collision] Detection error:', err.message);
+      }
+    }, config.collisionCheckIntervalMs);
+
+    if (this.collisionInterval.unref) {
+      this.collisionInterval.unref();
+    }
+  }
+
+  startTrajectoryCleanup() {
+    this.trajectoryCleanupInterval = setInterval(() => {
+      this.trajectoryPredictor.cleanup();
+    }, config.trajectoryCleanupIntervalMs);
+
+    if (this.trajectoryCleanupInterval.unref) {
+      this.trajectoryCleanupInterval.unref();
     }
   }
 
@@ -136,6 +234,8 @@ class AISTrackerServer {
 
     this.wsServer.updateVessel(vesselData);
 
+    this.trajectoryPredictor.updateVessel(data.mmsi, vesselData);
+
     if (this.db) {
       this.db.insertPosition(data).catch(err => {
         console.error('[DB] Position insert error:', err.message);
@@ -162,6 +262,8 @@ class AISTrackerServer {
     };
     this.wsServer.updateVessel(wsData);
 
+    this.trajectoryPredictor.updateVessel(data.mmsi, wsData);
+
     if (this.db) {
       this.db.upsertVessel(data.mmsi, staticData).catch(err => {
         console.error('[DB] Vessel upsert error:', err.message);
@@ -173,14 +275,24 @@ class AISTrackerServer {
     setInterval(() => {
       const uptimeSec = Math.floor((Date.now() - this.stats.startTime) / 1000);
       const rate = this.stats.sentencesReceived / Math.max(uptimeSec, 1);
+      const decoderStats = this.decoder.getStats();
       console.log(`[Stats] Sentences: ${this.stats.sentencesReceived} | Decoded: ${this.stats.messagesDecoded} | ` +
         `Positions: ${this.stats.positionsProcessed} | Rate: ${rate.toFixed(1)}/s | ` +
-        `Vessels: ${this.wsServer.getVesselCount()} | WS Clients: ${this.wsServer.getClientCount()}`);
+        `Vessels: ${this.wsServer.getVesselCount()} | WS Clients: ${this.wsServer.getClientCount()} | ` +
+        `Tracked: ${this.trajectoryPredictor.vessels.size} | Alerts: ${this.stats.collisionAlerts} | ` +
+        `Decoder pending: ${decoderStats.pendingMessages}`);
     }, 10000);
   }
 
   async stop() {
     console.log('\nShutting down server...');
+
+    if (this.predictionInterval) clearInterval(this.predictionInterval);
+    if (this.collisionInterval) clearInterval(this.collisionInterval);
+    if (this.trajectoryCleanupInterval) clearInterval(this.trajectoryCleanupInterval);
+
+    this.decoder.destroy();
+
     if (this.tcpServer) await this.tcpServer.stop();
     if (this.tcpClient) this.tcpClient.disconnect();
     if (this.wsServer) await this.wsServer.stop();

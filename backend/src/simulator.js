@@ -38,21 +38,41 @@ class AISSimulator {
     const baseLon = 122.23;
 
     for (let i = 0; i < config.vesselCount; i++) {
-      const angle = (i / config.vesselCount) * Math.PI * 2;
-      const radius = 0.5 + Math.random() * 1.5;
+      let lat, lon, cog, sog;
+
+      if (i < 6) {
+        const t = i / 6;
+        lat = baseLat + 0.3;
+        lon = baseLon - 0.5 + t * 1.0;
+        cog = 90 + (Math.random() - 0.5) * 20;
+        sog = 10 + Math.random() * 8;
+      } else if (i < 12) {
+        const t = (i - 6) / 6;
+        lat = baseLat - 0.3;
+        lon = baseLon + 0.5 - t * 1.0;
+        cog = 270 + (Math.random() - 0.5) * 20;
+        sog = 10 + Math.random() * 8;
+      } else {
+        const angle = (i / config.vesselCount) * Math.PI * 2;
+        const radius = 0.5 + Math.random() * 1.5;
+        lat = baseLat + Math.sin(angle) * radius + (Math.random() - 0.5) * 0.2;
+        lon = baseLon + Math.cos(angle) * radius * 1.5 + (Math.random() - 0.5) * 0.3;
+        cog = Math.random() * 360;
+        sog = 5 + Math.random() * 20;
+      }
 
       this.vessels.push({
         mmsi: String(413000000 + i),
         name: SHIP_NAMES[i % SHIP_NAMES.length],
         shipType: SHIP_TYPES[i % SHIP_TYPES.length],
-        latitude: baseLat + Math.sin(angle) * radius + (Math.random() - 0.5) * 0.2,
-        longitude: baseLon + Math.cos(angle) * radius * 1.5 + (Math.random() - 0.5) * 0.3,
-        cog: Math.random() * 360,
-        sog: 5 + Math.random() * 20,
-        heading: Math.floor(Math.random() * 360),
+        latitude: lat,
+        longitude: lon,
+        cog,
+        sog,
+        heading: Math.floor(cog),
         navStatus: i % 5 === 0 ? 1 : 0,
-        speed: 0.001 + Math.random() * 0.003,
-        turnRate: (Math.random() - 0.5) * 2
+        speed: sog * 0.0001 + 0.0005,
+        turnRate: i < 12 ? (Math.random() - 0.5) * 0.3 : (Math.random() - 0.5) * 2
       });
     }
   }

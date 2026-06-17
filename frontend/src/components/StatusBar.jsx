@@ -33,6 +33,12 @@ function StatusBar() {
         </span>
       </div>
       <div className="status-item">
+        <span className="status-label">碰撞告警</span>
+        <span className={`status-value ${stats.activeAlerts > 0 ? 'alert' : ''}`}>
+          {stats.activeAlerts}
+        </span>
+      </div>
+      <div className="status-item">
         <span className="status-label">更新速率</span>
         <span className="status-value">{stats.updatesPerSecond}/s</span>
       </div>
