@@ -1,0 +1,29 @@
+:root {
+  --primary-color: #1a73e8;
+  --bg-dark: #0a1628;
+  --bg-panel: rgba(10, 22, 40, 0.9);
+  --text-primary: #ffffff;
+  --text-secondary: #9fb3c8;
+  --border-color: rgba(255, 255, 255, 0.1);
+  --success: #00c853;
+  --warning: #ffb300;
+  --danger: #ff5252;
+}
+
+* {
+  margin: 0;
+  padding: 0;
+  box-sizing: border-box;
+}
+
+html, body, #root {
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif;
+}
+
+body {
+  background: var(--bg-dark);
+  color: var(--text-primary);
+}
